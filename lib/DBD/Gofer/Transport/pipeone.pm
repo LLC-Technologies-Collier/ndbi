@@ -127,8 +127,15 @@ sub read_response_from_fh {
 
     die "No handles to read response from" unless $ios->count;
 
+    my $timeout = $self->go_timeout;
+    my $can_read_timeout = $timeout ? $timeout : undef;
+
     while ($ios->count) {
-        my @readable = $ios->can_read();
+        my @readable = $ios->can_read($can_read_timeout);
+        if ($can_read_timeout && !@readable) {
+            $self->trace_msg("can_read timed out\n") if $trace;
+            last;
+        }
         for my $fh (@readable) {
             local $_;
             my $actions = $fh_actions->{$fh} || die "panic: no action for $fh";
