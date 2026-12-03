@@ -88,6 +88,7 @@ typedef struct dbih_com_std_st {
     U32  flags;
     int  call_depth;    /* used by DBI to track nested calls (int)      */
     U16  type;          /* DBIt_DR, DBIt_DB, DBIt_ST                    */
+    U16  async_flags;   /* DBIaf_* flags (occupies alignment padding)   */
     HV   *my_h;         /* copy of outer handle HV (not refcounted)     */
     SV   *parent_h;     /* parent inner handle (ref to hv) (r.c.inc)    */
     imp_xxh_t *parent_com;      /* parent com struct shortcut           */
@@ -181,6 +182,7 @@ typedef struct {                /* -- FIELD DESCRIPTOR --               */
 
 #define DBIc_FLAGS(imp)         _imp2com(imp, std.flags)
 #define DBIc_TYPE(imp)          _imp2com(imp, std.type)
+#define DBIc_ASYNC_FLAGS(imp)   _imp2com(imp, std.async_flags)
 #define DBIc_CALL_DEPTH(imp)    _imp2com(imp, std.call_depth)
 #define DBIc_MY_H(imp)          _imp2com(imp, std.my_h)
 #define DBIc_PARENT_H(imp)      _imp2com(imp, std.parent_h)
@@ -289,56 +291,38 @@ typedef struct {                /* -- FIELD DESCRIPTOR --               */
 #define DBIcf_Callbacks   0x200000      /* has Callbacks attribute hash         */
 #define DBIcf_AIADESTROY  0x400000      /* auto DBIcf_IADESTROY if pid changes  */
 #define DBIcf_RaiseWarn   0x800000      /* throw exception (croak) on warn      */
-/* Async I/O bit allocation in high bytes of flags integer */
+/* Async I/O: single opt-in bit in U32 flags (7 bits remain free for core);
+   sub-state flags live in std.async_flags (U16, 13 bits free for growth). */
 #define DBIcf_Async               0x01000000
-#define DBIcf_AsyncWantRead       0x02000000
-#define DBIcf_AsyncWantWrite      0x04000000
-#define DBIcf_AsyncMultiplex      0x08000000
-#define DBIcf_AsyncBufferWrites   0x10000000
 /* NOTE: new flags may require clone() to be updated */
 
-/* Standard error state for event loop yield */
-#ifndef DBI_E_WOULDBLOCK
-#define DBI_E_WOULDBLOCK -1
-#endif
+/* U16 async_flags bit allocation (DBIc_ASYNC_FLAGS(imp_xxh)) */
+#define DBIaf_WantRead            0x0001
+#define DBIaf_WantWrite           0x0002
+#define DBIaf_Multiplex           0x0004
+#define DBIaf_INHERITMASK         (U16)( DBIaf_Multiplex )
 
 /* Core accessor Macros for driver authors */
 #define DBIc_ASYNC(imp_xxh)             (DBIc_FLAGS(imp_xxh) & DBIcf_Async)
 #define DBIc_ASYNC_on(imp_xxh)          (DBIc_FLAGS(imp_xxh) |= DBIcf_Async)
 #define DBIc_ASYNC_off(imp_xxh)         (DBIc_FLAGS(imp_xxh) &= ~DBIcf_Async)
 
-#define DBIc_ASYNC_WANT_READ(imp_xxh)      (DBIc_FLAGS(imp_xxh) & DBIcf_AsyncWantRead)
-#define DBIc_ASYNC_WANT_READ_on(imp_xxh)   (DBIc_FLAGS(imp_xxh) |= DBIcf_AsyncWantRead)
-#define DBIc_ASYNC_WANT_READ_off(imp_xxh)  (DBIc_FLAGS(imp_xxh) &= ~DBIcf_AsyncWantRead)
+#define DBIc_ASYNC_WANT_READ(imp_xxh)      (DBIc_ASYNC_FLAGS(imp_xxh) & DBIaf_WantRead)
+#define DBIc_ASYNC_WANT_READ_on(imp_xxh)   (DBIc_ASYNC_FLAGS(imp_xxh) |= DBIaf_WantRead)
+#define DBIc_ASYNC_WANT_READ_off(imp_xxh)  (DBIc_ASYNC_FLAGS(imp_xxh) &= ~DBIaf_WantRead)
 
-#define DBIc_ASYNC_WANT_WRITE(imp_xxh)     (DBIc_FLAGS(imp_xxh) & DBIcf_AsyncWantWrite)
-#define DBIc_ASYNC_WANT_WRITE_on(imp_xxh)  (DBIc_FLAGS(imp_xxh) |= DBIcf_AsyncWantWrite)
-#define DBIc_ASYNC_WANT_WRITE_off(imp_xxh) (DBIc_FLAGS(imp_xxh) &= ~DBIcf_AsyncWantWrite)
+#define DBIc_ASYNC_WANT_WRITE(imp_xxh)     (DBIc_ASYNC_FLAGS(imp_xxh) & DBIaf_WantWrite)
+#define DBIc_ASYNC_WANT_WRITE_on(imp_xxh)  (DBIc_ASYNC_FLAGS(imp_xxh) |= DBIaf_WantWrite)
+#define DBIc_ASYNC_WANT_WRITE_off(imp_xxh) (DBIc_ASYNC_FLAGS(imp_xxh) &= ~DBIaf_WantWrite)
 
-#define DBIc_ASYNC_MULTIPLEX(imp_xxh)      (DBIc_FLAGS(imp_xxh) & DBIcf_AsyncMultiplex)
-#define DBIc_ASYNC_MULTIPLEX_on(imp_xxh)   (DBIc_FLAGS(imp_xxh) |= DBIcf_AsyncMultiplex)
-#define DBIc_ASYNC_MULTIPLEX_off(imp_xxh)  (DBIc_FLAGS(imp_xxh) &= ~DBIcf_AsyncMultiplex)
-
-#define DBIc_ASYNC_BUFFER_WRITES(imp_xxh)     (DBIc_FLAGS(imp_xxh) & DBIcf_AsyncBufferWrites)
-#define DBIc_ASYNC_BUFFER_WRITES_on(imp_xxh)  (DBIc_FLAGS(imp_xxh) |= DBIcf_AsyncBufferWrites)
-#define DBIc_ASYNC_BUFFER_WRITES_off(imp_xxh) (DBIc_FLAGS(imp_xxh) &= ~DBIcf_AsyncBufferWrites)
+#define DBIc_ASYNC_MULTIPLEX(imp_xxh)      (DBIc_ASYNC_FLAGS(imp_xxh) & DBIaf_Multiplex)
+#define DBIc_ASYNC_MULTIPLEX_on(imp_xxh)   (DBIc_ASYNC_FLAGS(imp_xxh) |= DBIaf_Multiplex)
+#define DBIc_ASYNC_MULTIPLEX_off(imp_xxh)  (DBIc_ASYNC_FLAGS(imp_xxh) &= ~DBIaf_Multiplex)
 
 #define DBIh_ASYNC_CLEAR_WANT(imp_xxh)                                           \
     STMT_START {                                                                 \
         DBIc_ASYNC_WANT_READ_off(imp_xxh);                                       \
         DBIc_ASYNC_WANT_WRITE_off(imp_xxh);                                      \
-    } STMT_END
-
-#define DBIh_ASYNC_SET_WOULDBLOCK(h, imp_xxh)                                    \
-    STMT_START {                                                                 \
-        if (DBIc_DBISTATE(imp_xxh)->async_wouldblock_sv) {                       \
-            sv_setsv(DBIc_ERR(imp_xxh),                                          \
-                (SV*)DBIc_DBISTATE(imp_xxh)->async_wouldblock_sv);               \
-        } else {                                                                 \
-            sv_setiv(DBIc_ERR(imp_xxh), DBI_E_WOULDBLOCK);                       \
-        }                                                                        \
-        sv_setpv(DBIc_ERRSTR(imp_xxh), "Asynchronous Would Block");              \
-        sv_setpvn(DBIc_STATE(imp_xxh), "HYAS0", 5);                              \
     } STMT_END
 
 #define DBIh_ASYNC_NOTIFY_WATCHER(h, imp_xxh, fd, event, mode)                   \
@@ -350,8 +334,7 @@ typedef struct {                /* -- FIELD DESCRIPTOR --               */
 
 #define DBIcf_INHERITMASK               /* what NOT to pass on to children */   \
   (U32)( DBIcf_COMSET | DBIcf_IMPSET | DBIcf_ACTIVE | DBIcf_IADESTROY \
-  | DBIcf_AutoCommit | DBIcf_BegunWork | DBIcf_Executed | DBIcf_Callbacks \
-  | DBIcf_AsyncWantRead | DBIcf_AsyncWantWrite )
+  | DBIcf_AutoCommit | DBIcf_BegunWork | DBIcf_Executed | DBIcf_Callbacks )
 
 /* general purpose bit setting and testing macros                       */
 #define DBIbf_is( bitset,flag)          ((bitset) &   (flag))
@@ -527,9 +510,8 @@ struct dbistate_st {
 
     /* WARNING: Only add new structure members here, and reduce pad2 to keep */
     /* the memory footprint exactly the same */
-    SV *async_wouldblock_sv;
     void (*async_notify_watcher) _((SV *h, imp_xxh_t *imp_xxh, int fd, const char *event, const char *mode));
-    void *pad2[1];
+    void *pad2[2];
 };
 
 /* macros for backwards compatibility */

@@ -5,7 +5,7 @@ use Test::More;
 if ($ENV{DBI_AUTOPROXY}) {
     plan skip_all => 'Gofer DBI_AUTOPROXY';
 } else {
-    plan tests => 32;
+    plan tests => 33;
 }
 use DBI qw(:async);
 
@@ -22,8 +22,8 @@ cmp_ok($dbh->{Async}, '==', 1, 'Async flag is active');
 my %watcher_events;
 my $watcher = {
     on_add => sub {
-        my ($fd, $mode) = @_;
-        push @{ $watcher_events{add} }, { fd => $fd, mode => $mode };
+        my ($fd, $mode, $ready_cb) = @_;
+        push @{ $watcher_events{add} }, { fd => $fd, mode => $mode, cb => $ready_cb };
     },
     on_remove => sub {
         my ($fd) = @_;
@@ -47,7 +47,8 @@ eval { $rv = $sth->execute(); };
 ok(!$@, 'Non-blocking execute() does not croak under RaiseError => 1');
 is($rv, '0E0', 'execute() returns 0E0 on async yield');
 cmp_ok($dbh->{AsyncWantRead}, '==', 1, 'AsyncWantRead flag activated on handle');
-ok(DBI::is_wouldblock($sth->err), 'sth->err evaluates to DBI_E_WOULDBLOCK');
+ok(DBI::is_wouldblock($sth), 'DBI::is_wouldblock($sth) is true while AsyncWantRead is active');
+is($sth->err, undef, 'would-block does not overload sth->err');
 
 # 6. Watcher Notification Verification
 ok($watcher_events{add}, 'on_add watcher callback triggered');
@@ -77,9 +78,10 @@ ok($pipe_w, 'Retrieved pipe write handle');
 
 $pipe_w->syswrite("101,Spanner\n");
 
-# 9. Driver Polling Hook Processing
-my $poll_rc = $dbh->async_read_ready();
-cmp_ok($poll_rc, '==', 1, 'async_read_ready() returns 1 (progress made)');
+# 9. Driver Readiness Callback Processing (DBI-supplied callback passed to on_add)
+my $ready_cb = $watcher_events{add}->[0]->{cb};
+my $poll_rc = ref($ready_cb) eq 'CODE' ? $ready_cb->('r') : undef;
+cmp_ok($poll_rc, '==', 1, 'DBI-supplied on_ready_cb returns 1 (progress made)');
 cmp_ok($dbh->{AsyncWantRead}, '==', 0, 'AsyncWantRead flag cleared');
 
 ok($watcher_events{remove}, 'on_remove watcher callback triggered');
@@ -100,7 +102,7 @@ SKIP: {
     skip "fetch_async_hashref not supported in PurePerl", 3 if $DBI::PurePerl;
 
     $pipe_w->syswrite("102,Hashref\n");
-    $dbh->async_read_ready(); # process it
+    $ready_cb->('r'); # process via DBI-supplied readiness callback
 
     my $hash_row = $sth->fetch_async_hashref();
     ok($hash_row, 'fetch_async_hashref() returned hashref');

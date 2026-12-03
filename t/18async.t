@@ -1,13 +1,10 @@
 #!perl -w
 
 use strict;
-use Test::More tests => 34;
+use Test::More tests => 31;
 use DBI qw(:async);
 
-# 1. Constant Export
-cmp_ok(DBI_E_WOULDBLOCK, '==', -1, 'DBI_E_WOULDBLOCK is exported as -1');
-
-# Connect to standard test driver (DBD::ExampleP)
+# 1. Connect to standard test driver (DBD::ExampleP)
 my $dbh = DBI->connect('dbi:ExampleP:', '', '', { PrintError => 0, RaiseError => 0 });
 ok($dbh, 'Connected to ExampleP handle');
 
@@ -16,10 +13,9 @@ cmp_ok($dbh->{Async}, '==', 0, 'Async defaults to 0');
 cmp_ok($dbh->{AsyncWantRead}, '==', 0, 'AsyncWantRead defaults to 0');
 cmp_ok($dbh->{AsyncWantWrite}, '==', 0, 'AsyncWantWrite defaults to 0');
 cmp_ok($dbh->{AsyncMultiplex}, '==', 0, 'AsyncMultiplex defaults to 0');
-cmp_ok($dbh->{AsyncBufferWrites}, '==', 0, 'AsyncBufferWrites defaults to 0');
 
 SKIP: {
-    skip 'Setting attributes on proxy handle is not supported under Gofer', 14 if $ENV{DBI_AUTOPROXY};
+    skip 'Setting attributes on proxy handle is not supported under Gofer', 13 if $ENV{DBI_AUTOPROXY};
 
     # 3. Setting Volatile & Flag Attributes
     $dbh->{AsyncWantRead} = 1;
@@ -36,10 +32,6 @@ SKIP: {
     cmp_ok($dbh->{AsyncMultiplex}, '==', 1, 'AsyncMultiplex set to 1');
     $dbh->{AsyncMultiplex} = 0;
 
-    $dbh->{AsyncBufferWrites} = 1;
-    cmp_ok($dbh->{AsyncBufferWrites}, '==', 1, 'AsyncBufferWrites set to 1');
-    $dbh->{AsyncBufferWrites} = 0;
-
     # 4. Custom Complex Attributes (Watcher & ErrorDetails)
     my $watcher = { fd => 5, events => 1 };
     $dbh->{AsyncWatcher} = $watcher;
@@ -49,7 +41,7 @@ SKIP: {
     $dbh->{AsyncErrorDetails} = $err_details;
     is_deeply($dbh->{AsyncErrorDetails}, $err_details, 'AsyncErrorDetails stores and retrieves hashref');
 
-    # 5. Capability Validation Failure on Driver Lacking async_read_ready
+    # 5. Capability Validation Failure on Driver Lacking _async_read_ready
     eval { $dbh->{Async} = 1; };
     like($@, qr/Driver does not support/, 'Setting Async => 1 croaks on capability-less driver');
 
@@ -57,7 +49,7 @@ SKIP: {
     {
         no warnings 'redefine', 'once';
         @DBD::Sponge::db::ISA = ('DBD::_::db');
-        local *DBD::Sponge::db::async_read_ready = sub {
+        local *DBD::Sponge::db::_async_read_ready = sub {
             my ($h) = @_;
             $h->STORE('AsyncWantRead', 0);
             return 1;
@@ -69,7 +61,7 @@ SKIP: {
         $inner->{ImplementorClass} = 'DBD::Sponge::db';
         bless $inner, 'DBD::Sponge::db';
         eval { $dbh->{Async} = 1; };
-        ok(!$@, 'Setting Async => 1 succeeds on driver defining async_read_ready');
+        ok(!$@, 'Setting Async => 1 succeeds on driver defining _async_read_ready');
         cmp_ok($dbh->{Async}, '==', 1, 'Async flag is active');
 
         # 7. Concurrency Lock Check (AsyncWantRead => 1 without AsyncMultiplex)
@@ -77,9 +69,9 @@ SKIP: {
         eval { $dbh->commit(); };
         like($@, qr/Synchronous concurrency violation/, 'Commit croaks when handle is busy with AsyncWantRead active');
 
-        # Allow polling methods while busy
-        eval { $dbh->async_read_ready(); };
-        ok(!$@, 'async_read_ready polling method permitted while AsyncWantRead is active');
+        # Allow internal readiness hooks while busy
+        eval { $dbh->_async_read_ready(); };
+        ok(!$@, '_async_read_ready internal hook permitted while AsyncWantRead is active');
         $dbh->{AsyncWantRead} = 0;
         cmp_ok($dbh->{AsyncWantRead}, '==', 0, 'AsyncWantRead cleared');
 
@@ -90,9 +82,9 @@ SKIP: {
 }
 
 # 8. Fallback Method Stubs on Standard Handles
-my $rc = $dbh->async_read_ready();
-is($rc, undef, 'async_read_ready fallback returns undef on capability-less handle');
-is($dbh->state, 'IM001', 'async_read_ready fallback sets SQLSTATE IM001');
+my $rc = $dbh->_async_read_ready();
+is($rc, undef, '_async_read_ready fallback returns undef on capability-less handle');
+is($dbh->state, 'IM001', '_async_read_ready fallback sets SQLSTATE IM001');
 
 # 9. Statement Handle Inheritance and execute_for_fetch Guard
 my $sth = $dbh->prepare('SELECT name FROM table');
@@ -102,22 +94,21 @@ cmp_ok($sth->{AsyncWantRead}, '==', 0, 'Statement handle does not inherit volati
 eval { $sth->execute_for_fetch(sub { return undef }); };
 ok(!$@, 'execute_for_fetch works when Async => 0');
 
-# 10. DBI::AsyncWatcher built-in adapter factory
-require_ok('DBI::AsyncWatcher');
-eval { DBI::AsyncWatcher->new('NoSuchLoop', $dbh); };
-like($@, qr/Unknown AsyncWatcher backend/, 'Unknown AsyncWatcher backend croaks cleanly');
-eval { DBI::AsyncWatcher->new('IO::Async', $dbh); };
-like($@, qr/requires loop/, 'IO::Async adapter requires loop argument');
-eval { DBI::AsyncWatcher->new(); };
-like($@, qr/Usage:/, 'DBI::AsyncWatcher->new validates required arguments');
+# 10. DBI::EventLoop base class and registry
+require_ok('DBI::EventLoop');
+eval { DBI::EventLoop->new()->watch_fd(0, 'r', sub {}); };
+like($@, qr/must implement watch_fd/, 'DBI::EventLoop base class requires subclass watch_fd');
+eval { DBI::EventLoop->new()->unwatch_fd(0); };
+like($@, qr/must implement unwatch_fd/, 'DBI::EventLoop base class requires subclass unwatch_fd');
+eval { DBI::EventLoop->attach(); };
+like($@, qr/Usage:/, 'DBI::EventLoop->attach validates handle argument');
 
-# 11. DBI_ASYNC_WOULDBLOCK dualvar & warning-free is_wouldblock()
+# 11. Handle-based warning-free is_wouldblock()
 {
     my @warns;
     local $SIG{__WARN__} = sub { push @warns, $_[0] };
-    ok(!DBI::is_wouldblock([1, 'row']), 'is_wouldblock returns false on arrayref without warning');
-    ok(!DBI::is_wouldblock('some error string'), 'is_wouldblock returns false on non-numeric string without warning');
-    is(scalar(@warns), 0, 'is_wouldblock emits zero warnings on refs and strings');
-    my $wb = DBI_ASYNC_WOULDBLOCK;
-    ok($wb eq 'DBI_ASYNC_WOULDBLOCK' && $wb == -1, 'DBI_ASYNC_WOULDBLOCK is a dualvar (-1 / DBI_ASYNC_WOULDBLOCK)');
+    ok(!is_wouldblock(undef), 'is_wouldblock returns false on undef without warning');
+    ok(!is_wouldblock('some error string'), 'is_wouldblock returns false on non-ref string without warning');
+    is(scalar(@warns), 0, 'is_wouldblock emits zero warnings on undef and strings');
+    ok(!is_wouldblock($dbh), 'is_wouldblock returns false on idle handle');
 }

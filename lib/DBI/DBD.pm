@@ -3185,12 +3185,16 @@ by implementing the required methods and managing the async state flags.
 =head2 Driver Capability Declaration
 
 To declare support for asynchronous execution, a driver must implement the
-C<async_read_ready> method (and optionally C<async_write_ready>) in its
-database handle (C<DBD::Driver::db>) and/or statement handle
+internal C<_async_read_ready> method (and optionally C<_async_write_ready>) in
+its database handle (C<DBD::Driver::db>) and/or statement handle
 (C<DBD::Driver::st>) packages.
 
-If a user attempts to set C<$h->{Async} = 1> on a driver that does not
-implement C<async_read_ready>, DBI will croak with an error indicating
+These leading-underscore methods are driver-internal hooks invoked by DBI's
+readiness callback supplied to event-loop backends (similar to C<_login>);
+application code does not call them directly.
+
+If a user attempts to set C<$h-E<gt>{Async} = 1> on a driver that does not
+implement C<_async_read_ready>, DBI will croak with an error indicating
 lack of support.
 
 =head2 The Async Protocol and State Flags
@@ -3231,18 +3235,17 @@ In this case, the driver MUST:
 
 =over 4
 
-=item 1. Call C<$sth->set_err(DBI_ASYNC_WOULDBLOCK, ...)> (or C<DBIh_ASYNC_SET_WOULDBLOCK(sth, imp_sth)> in C/XS) to notify DBI.
+=item 1. Set C<$sth-E<gt>STORE('AsyncWantRead', 1)> (and/or C<AsyncWantWrite>, mirrored onto C<$dbh> for non-multiplexed drivers), and notify the watcher via C<DBIh_ASYNC_NOTIFY_WATCHER(sth, imp_sth, fd, "on_add", "r")> in C/XS or C<DBI::_notify_async_watcher($dbh, $fd, 'on_add', 'r')> in Pure Perl. Do B<not> call C<set_err()> for would-block; keep C<$h-E<gt>err> strictly for real errors.
 
-=item 2. Set C<$sth->STORE('AsyncWantRead', 1)> (and/or C<AsyncWantWrite>), and call C<DBIh_ASYNC_NOTIFY_WATCHER(sth, imp_sth, fd, "on_add", "r")> in C/XS.
-
-=item 3. Return C<"0E0"> (C<0> from C<dbd_st_execute> in C/XS).
+=item 2. Return C<"0E0"> from C<execute> (C<0> from C<dbd_st_execute> in C/XS), or C<undef> from C<fetchrow_arrayref> / C<fetch_async_row>.
 
 =back
 
-=head2 The async_read_ready() and async_write_ready() methods
+=head2 The _async_read_ready() and _async_write_ready() driver hooks
 
-These methods are called by the user's event loop (or explicitly by the user)
-when the handle's associated file descriptor becomes ready.
+These driver-internal hooks are invoked via the readiness callback that DBI
+passes to the active L<DBI::EventLoop> backend (or custom C<AsyncWatcher>)
+whenever the handle's associated file descriptor becomes ready.
 
 The driver implementation should:
 
@@ -3252,7 +3255,7 @@ The driver implementation should:
 
 =item 2. If the operation is still pending, return C<0> without clearing C<AsyncWantRead>/C<AsyncWantWrite>. (Do NOT return C<undef> for still-pending; in DBI, C<undef> indicates an error.)
 
-=item 3. If the operation is complete (success or failure), clear C<AsyncWantRead>/C<AsyncWantWrite> (via C<DBIh_ASYNC_CLEAR_WANT(imp_xxh)> in C/XS) and notify C<on_remove> via C<DBIh_ASYNC_NOTIFY_WATCHER(h, imp_xxh, fd, "on_remove", NULL)>.
+=item 3. If the operation is complete (success or failure), clear C<AsyncWantRead>/C<AsyncWantWrite> (via C<DBIh_ASYNC_CLEAR_WANT(imp_xxh)> in C/XS) and notify C<on_remove> via C<DBIh_ASYNC_NOTIFY_WATCHER(h, imp_xxh, fd, "on_remove", NULL)> (or C<DBI::_notify_async_watcher($h, $fd, 'on_remove')>).
 
 =item 4. Return the row count / C<"0E0"> on completion, or C<undef> on error.
 
@@ -3269,29 +3272,78 @@ existing statement handles.
 Drivers should handle cases where C<Async> is toggled on a statement handle
 after preparation but before execution, if supported.
 
-=head2 AsyncWatcher Integration
+=head2 DBI::EventLoop and AsyncWatcher Integration
 
-Users can provide an C<AsyncWatcher> attribute (either manually or via
-C<DBI::AsyncWatcher->new('AnyEvent', $dbh)>, supporting C<IO::Async>,
-C<AnyEvent>, C<EV>, and C<Mojo::IOLoop>) to integrate handle readiness
-detection into event loops.
+Users integrate DBI with external event loops by loading a pluggable
+L<DBI::EventLoop> backend module (for example C<use DBI::EventLoop::Mojo;>,
+C<use DBI::EventLoop::IO::Async;>, C<use DBI::EventLoop::AnyEvent;>,
+C<use DBI::EventLoop::EV;>, or C<use DBI::EventLoop::Coro;>), or by supplying a
+custom C<AsyncWatcher> callback hash directly on C<$dbh>.
 
-C/XS drivers should invoke C<DBIh_ASYNC_NOTIFY_WATCHER(h, imp_xxh, fd, event, mode)>
-when changing C<AsyncWantRead>/C<AsyncWantWrite> states to trigger adding/removing
-descriptors to/from the event loop.
+C/XS drivers invoke C<DBIh_ASYNC_NOTIFY_WATCHER(h, imp_xxh, fd, event, mode)>
+(and Pure Perl drivers invoke C<DBI::_notify_async_watcher($h, $fd, $event, $mode)>)
+when changing C<AsyncWantRead>/C<AsyncWantWrite> states. For C<on_add> and
+C<on_modify>, DBI automatically supplies a readiness callback C<$on_ready_cb>
+as the third argument (C<($fd, $mode, $on_ready_cb)>) so event-loop backends
+never need to call driver readiness methods directly. Drivers without an
+exposable file descriptor (such as ODBC) may emit C<on_poll> / C<on_unpoll>
+passing C<($interval_ms, $on_ready_cb)>.
+
+Optionally, a L<DBI::EventLoop> backend or C<AsyncWatcher> hash may also supply
+two cooperative-yielding callbacks so existing synchronous DBI idioms (such as
+C<while (my @row = $sth-E<gt>fetchrow_array)>, C<selectall_arrayref>, C<do>,
+and C<execute_for_fetch>) work transparently without modifying call sites:
+
+=over 4
+
+=item C<on_wait =E<gt> sub { my ($h, $mode) = @_; ... }>
+
+Invoked by DBI's dispatcher whenever a non-blocking method returns
+C<DBI_ASYNC_WOULDBLOCK> while C<AsyncWantRead> or C<AsyncWantWrite> is active.
+C<on_wait> yields to the event loop until I/O progresses (for example, parking a
+C<Coro> thread or running one event-loop tick) and optionally returns the
+completion value from C<$on_ready_cb>. For single-row fetch methods (C<fetch>,
+C<fetchrow_arrayref>, C<fetchrow_array>, C<fetchrow>, C<fetchrow_hashref>,
+C<fetch_async_row>, C<fetch_async_hashref>), DBI retries the fetch after
+waiting; for single-shot commands (such as C<execute>), DBI returns the
+completed result directly.
+
+=item C<on_busy =E<gt> sub { my ($h, $mode) = @_; ... }>
+
+Optional callback intended for stackful coroutine environments (such as
+C<Coro>). When a non-multiplexed handle already has C<AsyncWantRead> or
+C<AsyncWantWrite> active, DBI invokes C<on_busy> before croaking with a
+concurrency violation. Returning true tells DBI to re-check the handle's busy
+flags; returning false (for example, on same-coroutine re-entrancy) causes DBI
+to croak immediately.
+
+=back
+
+Drivers do not need any special code to support C<on_wait>, C<on_busy>, or
+individual event loops; implementing C<_async_read_ready> /
+C<_async_write_ready> and the C<DBIh_ASYNC_*> notification contract is
+sufficient.
 
 =head2 Thread and Fork Safety
 
 Drivers must be vigilant about PID changes. If C<Async> is enabled, DBI dispatch
 layers will reject invocations of standard methods from child processes with
 "PID mismatch" errors to prevent corrupting state. Drivers should check
-C<imp_xxh->com.std.pid> or equivalent to ensure handle validity.
+C<imp_xxh-E<gt>com.std.pid> or equivalent to ensure handle validity.
 
-=head2 Concurrency Violations
+=head2 Concurrency Violations and Mid-Flight Teardown
 
 Drivers operating in non-multiplexed mode should rely on DBI core to reject
 attempts to invoke blocking synchronous methods on handles while an asynchronous
-operation is pending (i.e., while C<AsyncWantRead> is active).
+operation is pending (i.e., while C<AsyncWantRead> or C<AsyncWantWrite> is
+active), unless an C<AsyncWatcher> C<on_busy> callback serializes access.
+
+C<finish>, C<disconnect>, and C<DESTROY> are exempted from the concurrency guard
+so callers can cancel or tear down in-flight handles cleanly. Whenever a handle
+is finished, disconnected, or destroyed while C<AsyncWantRead> or
+C<AsyncWantWrite> is active, the driver MUST clear those flags and emit
+C<on_remove> (or C<on_unpoll>) B<before> closing the underlying socket file
+descriptor so event loops never watch a closed or recycled FD.
 
 
 =head1 SUBCLASSING DBI DRIVERS

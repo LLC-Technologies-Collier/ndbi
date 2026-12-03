@@ -42,7 +42,7 @@ lib/DBD/Mem.pm			A pure-perl in-memory driver using DBI::DBD::SqlEngine
 lib/DBD/NullP.pm		An empty example Driver module
 lib/DBD/Proxy.pm		Proxy driver
 lib/DBD/Sponge.pm		A driver for fake cursors (precached data)
-lib/DBI/AsyncWatcher.pm		Built-in AsyncWatcher adapters for common Perl event loops
+lib/DBI/EventLoop.pm		Base class and registry for pluggable DBI async event-loop backends
 lib/DBI/Changes.pm
 lib/DBI/Const/GetInfo/ANSI.pm	GetInfo data based on ANSI standard
 lib/DBI/Const/GetInfo/ODBC.pm	GetInfo data based on ODBC standard
@@ -102,6 +102,7 @@ t/19mock_async.t
 t/19fhtrace.t
 t/20meta.t
 t/20async_regression.t
+t/21async_yield.t
 t/30subclass.t
 t/31methcache.t			Test caching of inner methods
 t/35thrclone.t

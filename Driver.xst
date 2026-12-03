@@ -143,6 +143,17 @@ selectall_arrayref(...)
     SV *attr = &PL_sv_undef;
     imp_sth_t *imp_sth;
     CODE:
+#ifdef DBIcf_Async
+    {
+        D_imp_dbh(ST(0));
+        if (DBIc_ASYNC(imp_dbh)) {
+            SV *tmp = dbixst_bounce_method("DBD::~DRIVER~::db::SUPER::selectall_arrayref", items);
+            SPAGAIN;
+            ST(0) = tmp;
+            XSRETURN(1);
+        }
+    }
+#endif
     if (items > 2) {
         attr = ST(2);
         if (SvROK(attr) &&
@@ -204,6 +215,37 @@ selectrow_arrayref(...)
     SV *sth;
     AV *row_av;
     PPCODE:
+#ifdef DBIcf_Async
+    {
+        D_imp_dbh(ST(0));
+        if (DBIc_ASYNC(imp_dbh)) {
+            SV *row_rv = dbixst_bounce_method("DBD::~DRIVER~::db::SUPER::selectrow_arrayref", items);
+            SPAGAIN;
+            XSprePUSH;
+            if (!SvROK(row_rv) || SvTYPE(SvRV(row_rv)) != SVt_PVAV) {
+                if (!is_selectrow_array || GIMME_V == G_SCALAR) {
+                    XPUSHs(&PL_sv_undef);
+                    XSRETURN(1);
+                }
+                XSRETURN_EMPTY;
+            }
+            if (is_selectrow_array) {
+                AV *av = (AV*)SvRV(row_rv);
+                int i;
+                int num_fields = (GIMME_V == G_SCALAR)
+                    ? (AvFILL(av) >= 0 ? 1 : 0)
+                    : AvFILL(av) + 1;
+                EXTEND(sp, num_fields);
+                for (i = 0; i < num_fields; ++i) {
+                    PUSHs(AvARRAY(av)[i]);
+                }
+                XSRETURN(num_fields);
+            }
+            XPUSHs(row_rv);
+            XSRETURN(1);
+        }
+    }
+#endif
     if (SvROK(ST(1))) {
         MAGIC *mg;
         sth = ST(1);
@@ -738,6 +780,17 @@ fetchall_arrayref(sth, slice=&PL_sv_undef, batch_row_count=&PL_sv_undef)
     SV *        slice
     SV *        batch_row_count
     CODE:
+#ifdef DBIcf_Async
+    {
+        D_imp_sth(sth);
+        if (DBIc_ASYNC(imp_sth)) {
+            SV *tmp = dbixst_bounce_method("DBD::~DRIVER~::st::SUPER::fetchall_arrayref", 3);
+            SPAGAIN;
+            ST(0) = tmp;
+            XSRETURN(1);
+        }
+    }
+#endif
     if (SvOK(slice)) {  /* fallback to perl implementation */
         SV *tmp = dbixst_bounce_method("DBD::~DRIVER~::st::SUPER::fetchall_arrayref", 3);
         SPAGAIN;

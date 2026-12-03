@@ -18,8 +18,8 @@ plan tests => 6;
 # -------------------------------------------------------------------------
 # Item 1: Global Error Hijack
 # -------------------------------------------------------------------------
-subtest 'Item 1: Global Error Hijack' => sub {
-    plan tests => 3;
+subtest 'Item 1: Native -1 errors never hijacked (sync or async)' => sub {
+    plan tests => 4;
     
     sub trial {
         my ($label, $errval) = @_;
@@ -27,13 +27,22 @@ subtest 'Item 1: Global Error Hijack' => sub {
             PrintError => 0, RaiseError => 1,
         });
         my $died = 0;
-        eval { $dbh->set_err($errval, "simulated driver failure"); 1 } or $died = 1;
+        eval { $dbh->set_err($errval, 'simulated driver failure'); 1 } or $died = 1;
         ok($died, "$label raised error");
     }
 
     trial('err = -1  (integer)', -1);
-    trial('err = "-1" (string)', "-1");
+    trial('err = "-1" (string)', '-1');
     trial('err = 2    (control)',  2);
+
+    my $adbh = DBI->connect('dbi:MockAsync:', '', '', {
+        PrintError => 0, RaiseError => 1, Async => 1,
+    });
+    my $adied = 0;
+    eval { $adbh->set_err(-1, 'native -1 error on async handle'); 1 } or $adied = 1;
+    ok($adied, 'err = -1 still raises RaiseError on Async => 1 handle');
+    $adbh->{Async} = 0;
+    $adbh->disconnect();
 };
 
 # -------------------------------------------------------------------------

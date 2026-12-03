@@ -266,16 +266,76 @@ BEGIN {
 	dbi_profile dbi_profile_merge dbi_profile_merge_nodes dbi_time
    ) ], # notionally "in" DBI::Profile and normally imported from there
    async     => [ qw(
-	DBI_E_WOULDBLOCK
-	DBI_ASYNC_WOULDBLOCK
 	is_wouldblock
    ) ],
 );
 
 sub is_wouldblock {
-    my $err_value = shift;
-    return 0 if !defined($err_value) || ref($err_value);
-    return ($err_value eq 'DBI_ASYNC_WOULDBLOCK' || $err_value eq '-1') ? 1 : 0;
+    my ($h) = @_;
+    return 0 unless ref($h);
+    return 1 if $h->{AsyncWantRead} || $h->{AsyncWantWrite};
+    if (!$h->{AsyncMultiplex} && $h->{Database}) {
+        my $dbh = $h->{Database};
+        return 1 if $dbh->{AsyncWantRead} || $dbh->{AsyncWantWrite};
+    }
+    return 0;
+}
+
+sub _make_async_ready_cb {
+    my ($h) = @_;
+    my $weak_h = $h;
+    Scalar::Util::weaken($weak_h);
+    return sub {
+        my ($revents) = @_;
+        return undef unless $weak_h;
+        $revents = 'r' unless defined $revents;
+        my $rv;
+        $rv = $weak_h->_async_read_ready()  if $revents =~ /r/;
+        $rv = $weak_h->_async_write_ready() if $revents =~ /w/;
+        return $rv;
+    };
+}
+
+sub _notify_async_watcher {
+    my ($h, $fd, $event, $mode) = @_;
+    return unless defined $event && ref($h);
+    my $is_poll   = ($event eq 'on_poll')   ? 1 : 0;
+    my $is_unpoll = ($event eq 'on_unpoll') ? 1 : 0;
+    return if !$is_poll && !$is_unpoll && (!defined($fd) || $fd < 0);
+
+    my $inner   = tied(%$h) || $h;
+    my $watcher = $inner->{AsyncWatcher};
+    if (!$watcher && $inner->{Database}) {
+        my $p_inner = tied(%{ $inner->{Database} }) || $inner->{Database};
+        $watcher = $p_inner->{AsyncWatcher};
+    }
+    return unless $watcher && ref($watcher) eq 'HASH' && ref($watcher->{$event}) eq 'CODE';
+
+    if ($is_unpoll) {
+        $watcher->{$event}->();
+        return;
+    }
+
+    my $needs_cb = $is_poll || $event eq 'on_add' || $event eq 'on_modify';
+    my $ready_cb;
+    if ($needs_cb) {
+        $ready_cb = $inner->{_dbi_async_ready_cb};
+        if (!$ready_cb || ref($ready_cb) ne 'CODE') {
+            $ready_cb = _make_async_ready_cb($h);
+            $inner->{_dbi_async_ready_cb} = $ready_cb;
+        }
+    }
+
+    if ($is_poll) {
+        $watcher->{$event}->(defined($fd) && $fd >= 0 ? $fd : 10, $ready_cb);
+    }
+    elsif ($needs_cb) {
+        $watcher->{$event}->($fd, defined($mode) ? $mode : 'r', $ready_cb);
+    }
+    else {
+        $watcher->{$event}->($fd);
+    }
+    return;
 }
 
 $DBI::dbi_debug = 0;          # mixture of bit fields and int sub-fields
@@ -485,8 +545,8 @@ my $keeperr = { O=>0x0004 };
 	type_info_all	=> { U =>[1,1], O=>0x2200|0x0800 },
 	type_info	=> { U =>[1,2,'$data_type'], O=>0x2200 },
 	get_info	=> { U =>[2,2,'$info_type'], O=>0x2200|0x0800 },
-	async_read_ready  => { U =>[1,1] },
-	async_write_ready => { U =>[1,1] },
+	_async_read_ready  => { U =>[1,1] },
+	_async_write_ready => { U =>[1,1] },
     },
     st => {		# Statement Class Interface
 	bind_col	=> { U =>[3,4,'$column, \\$var [, \%attr]'] },
@@ -495,8 +555,8 @@ my $keeperr = { O=>0x0004 };
 	bind_param_inout=> { U =>[4,5,'$parameter, \\$var, $maxlen, [, \%attr]'] },
 	execute		=> { U =>[1,0,'[@args]'], O=>0x1040 },
 	last_insert_id	=> { U =>[1,6,'[$catalog [,$schema [,$table_name [,$field_name [, \%attr ]]]]]'], O=>0x2800 },
-	async_read_ready  => { U =>[1,1] },
-	async_write_ready => { U =>[1,1] },
+	_async_read_ready  => { U =>[1,1] },
+	_async_write_ready => { U =>[1,1] },
 
 	bind_param_array  => { U =>[3,4,'$parameter, $var [, \%attr]'] },
 	bind_param_inout_array => { U =>[4,5,'$parameter, \\@var, $maxlen, [, \%attr]'] },
@@ -1576,14 +1636,14 @@ sub _new_sth {	# called by DBD::<drivername>::db::prepare)
 	return $new_dbh;
     }
 
-    sub async_read_ready {
+    sub _async_read_ready {
         my ($h) = @_;
-        return $h->set_err($DBI::stderr, "Driver does not support asynchronous execution", "IM001");
+        return $h->set_err($DBI::stderr, 'Driver does not support asynchronous execution', 'IM001');
     }
 
-    sub async_write_ready {
+    sub _async_write_ready {
         my ($h) = @_;
-        return $h->set_err($DBI::stderr, "Driver does not support asynchronous execution", "IM001");
+        return $h->set_err($DBI::stderr, 'Driver does not support asynchronous execution', 'IM001');
     }
 
     sub quote_identifier {
@@ -1874,14 +1934,14 @@ sub _new_sth {	# called by DBD::<drivername>::db::prepare)
     our @ISA = qw(DBD::_::common);
     use strict;
 
-    sub async_read_ready {
+    sub _async_read_ready {
         my ($h) = @_;
-        return $h->set_err($DBI::stderr, "Driver does not support asynchronous execution", "IM001");
+        return $h->set_err($DBI::stderr, 'Driver does not support asynchronous execution', 'IM001');
     }
 
-    sub async_write_ready {
+    sub _async_write_ready {
         my ($h) = @_;
-        return $h->set_err($DBI::stderr, "Driver does not support asynchronous execution", "IM001");
+        return $h->set_err($DBI::stderr, 'Driver does not support asynchronous execution', 'IM001');
     }
 
     sub bind_param { Carp::croak("Can't bind_param, not implement by driver") }
@@ -2041,8 +2101,12 @@ sub _new_sth {	# called by DBD::<drivername>::db::prepare)
     sub execute_for_fetch {
 	my ($sth, $fetch_tuple_sub, $tuple_status) = @_;
 
-	Carp::croak("execute_for_fetch is not supported when Async => 1")
-		if $sth->FETCH('Async');
+	if ($sth->FETCH('Async')) {
+	    my $watcher = $sth->FETCH('AsyncWatcher')
+		|| ($sth->{Database} && $sth->{Database}->FETCH('AsyncWatcher'));
+	    Carp::croak('execute_for_fetch is not supported when Async => 1 without an AsyncWatcher on_wait callback')
+		unless $watcher && ref($watcher) eq 'HASH' && ref($watcher->{on_wait}) eq 'CODE';
+	}
 	# start with empty status array
 	($tuple_status) ? @$tuple_status = () : $tuple_status = [];
 

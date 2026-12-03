@@ -126,9 +126,7 @@ use constant IMA_CLEAR_CACHED_KIDS    => 0x10000; #/* clear CachedKids before ca
 
 use constant DBIstcf_STRICT           => 0x0001;
 use constant DBIstcf_DISCARD_STRING   => 0x0002;
-use constant DBI_E_WOULDBLOCK         => -1;
-use Scalar::Util ();
-use constant DBI_ASYNC_WOULDBLOCK     => Scalar::Util::dualvar(-1, 'DBI_ASYNC_WOULDBLOCK');
+use constant DBI_pp_NO_ERROR          => 0;
 
 
 
@@ -138,7 +136,6 @@ my %is_flag_attribute = map {$_ =>1 } qw(
 	AsyncWantRead
 	AsyncWantWrite
 	AsyncMultiplex
-	AsyncBufferWrites
 	AutoCommit
 	ChopBlanks
 	CompatMode
@@ -234,18 +231,34 @@ sub  _install_method {
     push @pre_call_frag, q{
         if ($h->{Async}) {
             if (defined $h->{dbi_pp_pid} && $$ != $h->{dbi_pp_pid}) {
-                Carp::croak("PID mismatch on async handle $h ($h->{dbi_pp_pid} vs $$): handle created in parent process cannot be used in child fork");
+                Carp::croak('PID mismatch on async handle ' . $h . ' (' . $h->{dbi_pp_pid} . ' vs ' . $$ . '): handle created in parent process cannot be used in child fork');
             }
-            my $p_dbh = $h->{Database};
-            my $is_mpx = $h->{AsyncMultiplex} || ($p_dbh && $p_dbh->{AsyncMultiplex});
-            my $want_r = $h->{AsyncWantRead}  || ($p_dbh && $p_dbh->{AsyncWantRead});
-            my $want_w = $h->{AsyncWantWrite} || ($p_dbh && $p_dbh->{AsyncWantWrite});
+            my $p_dbh   = $h->{Database};
+            my $p_inner = $p_dbh ? (tied(%$p_dbh) || $p_dbh) : undef;
+            my $is_mpx  = $h->{AsyncMultiplex} || ($p_inner && $p_inner->{AsyncMultiplex});
+            my $want_r  = $h->{AsyncWantRead}  || ($p_inner && $p_inner->{AsyncWantRead});
+            my $want_w  = $h->{AsyncWantWrite} || ($p_inner && $p_inner->{AsyncWantWrite});
             if (!$is_mpx && ($want_r || $want_w)) {
-                my $flag = $want_r ? 'AsyncWantRead' : 'AsyncWantWrite';
-                Carp::croak("Synchronous concurrency violation on busy handle $h: cannot invoke method while $flag is active");
+                my $get_busy = sub {
+                    my $w = $h->{AsyncWatcher} || ($p_inner && $p_inner->{AsyncWatcher});
+                    return ($w && ref($w) eq 'HASH' && ref($w->{on_busy}) eq 'CODE') ? $w->{on_busy} : undef;
+                };
+                my $on_busy = $get_busy->();
+                while (!$is_mpx && ($want_r || $want_w) && $on_busy) {
+                    my $mode = ($want_r && $want_w) ? 'rw' : ($want_r ? 'r' : 'w');
+                    last unless $on_busy->($orig_h, $mode);
+                    $is_mpx  = $h->{AsyncMultiplex} || ($p_inner && $p_inner->{AsyncMultiplex});
+                    $want_r  = $h->{AsyncWantRead}  || ($p_inner && $p_inner->{AsyncWantRead});
+                    $want_w  = $h->{AsyncWantWrite} || ($p_inner && $p_inner->{AsyncWantWrite});
+                    $on_busy = $get_busy->();
+                }
+                if (!$is_mpx && ($want_r || $want_w)) {
+                    my $flag = $want_r ? 'AsyncWantRead' : 'AsyncWantWrite';
+                    Carp::croak('Synchronous concurrency violation on busy handle ' . $h . ': cannot invoke method while ' . $flag . ' is active');
+                }
             }
         }
-    } unless $method_name =~ /^(async_read_ready|async_write_ready|FETCH|STORE|err|errstr|state|set_err|DESTROY)$/;
+    } unless $method_name =~ /^(_async_read_ready|_async_write_ready|FETCH|STORE|EXISTS|err|errstr|state|set_err|finish|disconnect|fetch_async_row|fetch_async_hashref|DESTROY)$/;
 
     push @pre_call_frag, q{
         delete $h->{CachedKids};
@@ -340,6 +353,90 @@ sub  _install_method {
     # --- post method call code fragments ---
     my @post_call_frag;
 
+    unless ($method_name =~ /^(_async_read_ready|_async_write_ready|FETCH|STORE|EXISTS|err|errstr|state|set_err|DESTROY)$/) {
+        my $is_retry_fetch = ($method_name =~ /^(?:fetch|fetchrow_arrayref|fetchrow_array|fetchrow|fetchrow_hashref|fetch_async_row|fetch_async_hashref)$/) ? 1 : 0;
+        my $retry_frag = $is_retry_fetch
+            ? q{
+                        if ($sub) {
+                            (wantarray) ? (@ret = &$sub($h, @_)) : (@ret = scalar &$sub($h, @_));
+                        }
+                        else {
+                            last;
+                        }
+            }
+            : q{
+                        if ($wait_rv) {
+                            @ret = ($wait_rv);
+                        }
+                        else {
+                            @ret = ('0E0');
+                        }
+                        last;
+            };
+        push @post_call_frag, q[
+            if ($h->{Async} && !$keep_error && !$h->{err}) {
+                my $p_dbh   = $h->{Database};
+                my $p_inner = $p_dbh ? (tied(%$p_dbh) || $p_dbh) : undef;
+                my $is_mpx  = $h->{AsyncMultiplex} || ($p_inner && $p_inner->{AsyncMultiplex});
+                my $is_pending = sub {
+                    return 1 if $h->{AsyncWantRead} || $h->{AsyncWantWrite};
+                    return 1 if !$is_mpx && $p_inner && ($p_inner->{AsyncWantRead} || $p_inner->{AsyncWantWrite});
+                    return 0;
+                };
+                if ($is_pending->()) {
+                    my $get_wait = sub {
+                        my $w = $h->{AsyncWatcher} || ($p_inner && $p_inner->{AsyncWatcher});
+                        return ($w && ref($w) eq 'HASH' && ref($w->{on_wait}) eq 'CODE') ? $w->{on_wait} : undef;
+                    };
+                    if (my $on_wait = $get_wait->()) {
+                        while (!$h->{err} && $is_pending->()) {
+                            my $self_tracks = $h->{AsyncWantRead} || $h->{AsyncWantWrite} || $is_mpx;
+                            my $want_r = $h->{AsyncWantRead}  || (!$self_tracks && $p_inner && $p_inner->{AsyncWantRead});
+                            my $want_w = $h->{AsyncWantWrite} || (!$self_tracks && $p_inner && $p_inner->{AsyncWantWrite});
+                            last unless $want_r || $want_w;
+
+                            my $wait_rv;
+                            while ($want_r || $want_w) {
+                                last if $h->{err};
+                                last if !$is_mpx && $p_inner && $p_inner->{err};
+                                $on_wait = $get_wait->() or last;
+                                my $mode = ($want_r && $want_w) ? 'rw' : ($want_r ? 'r' : 'w');
+                                $wait_rv = $on_wait->($orig_h, $mode);
+                                $want_r = $h->{AsyncWantRead}  || (!$self_tracks && $p_inner && $p_inner->{AsyncWantRead});
+                                $want_w = $h->{AsyncWantWrite} || (!$self_tracks && $p_inner && $p_inner->{AsyncWantWrite});
+                            }
+
+                            my $has_real_err = 0;
+                            if ($h->{err}) {
+                                $has_real_err = 1;
+                            }
+                            elsif ((!$is_mpx || ($p_inner && !$p_inner->{Active})) && $p_inner && $p_inner->{err}) {
+                                $h->set_err($p_inner->{err}, $p_inner->{errstr}, $p_inner->{state});
+                                $has_real_err = 1;
+                            }
+
+                            if ($has_real_err || $want_r || $want_w) {
+                                $h->{Active} = 0 if $has_real_err && $h->{Database} && $method_name eq 'execute';
+                                @ret = (wantarray) ? () : (undef);
+                                last;
+                            }
+            ] . $retry_frag . q[
+                        }
+                    }
+                }
+            }
+        ];
+    }
+
+    push @post_call_frag, q[
+        if ($h->{Async}) {
+            my $w = $h->{AsyncWatcher};
+            if (ref($w) eq 'HASH' && ref($w->{on_disconnect}) eq 'CODE') {
+                $w->{on_disconnect}->('Database handle disconnected');
+            }
+        }
+    ] if $method_name eq 'disconnect';
+
     push @post_call_frag, q{
         if (my $trace_level = ($DBI::dbi_debug & 0xF)) {
 	    if ($h->{err}) {
@@ -389,7 +486,7 @@ sub  _install_method {
 	    my($pe,$pw,$re,$rw,$he) = @{$h}{qw(PrintError PrintWarn RaiseError RaiseWarn HandleError)};
 	    my $msg;
 
-	    if ($err && !is_wouldblock($err) && ($pe || $re || $he)	# error
+	    if ($err && ($pe || $re || $he)	# error
 	    or (!$err && length($err) && ($pw || $rw))	# warning
 	    ) {
 		my $last = ($DBI::last_method_except{$method_name})
@@ -437,6 +534,7 @@ sub  _install_method {
     my $method_code = q[
       sub {
         my $h = shift;
+	my $orig_h = $h;
 	my $h_inner = tied(%$h);
 	$h = $h_inner if $h_inner;
 
@@ -529,6 +627,7 @@ sub _setup_handle {
 	    RaiseError PrintError RaiseWarn PrintWarn HandleError HandleSetErr
 	    Warn LongTruncOk ChopBlanks AutoCommit ReadOnly
 	    ShowErrorStatement FetchHashKeyName LongReadLen CompatMode
+	    Async AsyncMultiplex
 	)) {
 	    $h_inner->{$_} = $parent->{$_}
 		if exists $parent->{$_} && !exists $h_inner->{$_};
@@ -897,7 +996,7 @@ sub STORE {
     if ($key eq 'Async') {
         if ($value) {
             my $imp = $h->{ImplementorClass} || ref($h);
-            my $code = $imp->can('async_read_ready');
+            my $code = $imp->can('_async_read_ready');
             my $stash_name = '';
             if ($code) {
                 require B;
@@ -907,6 +1006,16 @@ sub STORE {
             if (!$code || $stash_name =~ /^DBD::_::/ || $stash_name =~ /^DBI::/) {
                 Carp::croak('Driver does not support non-blocking asynchronous execution (Async => 1)');
             }
+            if (!$h->{Database} && ref($value) && eval { $value->isa('DBI::EventLoop') }) {
+                $h->{Async} = 1;
+                $value->attach($h);
+                return 1;
+            }
+            $h->{Async} = $value ? 1 : 0;
+            if (!$h->{Database} && !$h->{AsyncWatcher} && DBI::EventLoop->can('_auto_attach')) {
+                DBI::EventLoop->_auto_attach($h);
+            }
+            return 1;
         }
     }
     elsif ($key eq 'AutoCommit') {
