@@ -77,6 +77,12 @@ static int       dbih_sth_bind_col _((SV *sth, SV *col, SV *ref, SV *attribs));
 
 static int      set_err_char _((SV *h, imp_xxh_t *imp_xxh, const char *err_c, IV err_i, const char *errstr, const char *state, const char *method));
 static int      set_err_sv   _((SV *h, imp_xxh_t *imp_xxh, SV *err, SV *errstr, SV *state, SV *method));
+static int      dbih_is_async_pending _((imp_xxh_t *imp_xxh));
+static int      dbih_is_retryable_fetch_method _((const char *meth_name));
+static SV      *dbih_async_get_watcher_cb _((SV *h, imp_xxh_t *imp_xxh, const char *cb_name));
+static SV      *dbih_async_get_ready_cb _((SV *h, imp_xxh_t *imp_xxh));
+static void     dbih_async_notify_watcher _((SV *h, imp_xxh_t *imp_xxh, int fd, const char *event, const char *mode));
+
 static int      quote_type _((int sql_type, int p, int s, int *base_type, void *v));
 static int      sql_type_cast_svpv _((pTHX_ SV *sv, int sql_type, U32 flags, void *v));
 static I32      dbi_hash _((const char *string, long i));
@@ -171,6 +177,7 @@ typedef struct dbi_ima_st {
 #define IMA_HIDE_ERR_PARAMVALUES  0x00004000  /* ParamValues are not relevant */
 #define IMA_IS_FACTORY            0x00008000  /* new h ie connect and prepare */
 #define IMA_CLEAR_CACHED_KIDS     0x00010000  /* clear CachedKids before call */
+#define IMA_ASYNC_METHOD          0x00020000  /* non-blocking polling method  */
 
 #define DBIc_STATE_adjust(imp_xxh, state)                                \
     (SvOK(state)        /* SQLSTATE is implemented by driver   */        \
@@ -524,6 +531,8 @@ dbi_bootinit(dbistate_t * parent_dbis)
     DBIS->bind_col    = dbih_sth_bind_col;
     DBIS->sql_type_cast_svpv = sql_type_cast_svpv;
 
+    DBIS->async_notify_watcher = dbih_async_notify_watcher;
+
 
     /* Remember the last handle used. BEWARE! Sneaky stuff here!        */
     /* We want a handle reference but we don't want to increment        */
@@ -716,6 +725,195 @@ set_err_char(SV *h, imp_xxh_t *imp_xxh, const char *err_c, IV err_i, const char 
 
 
 static int
+dbih_is_async_pending(imp_xxh_t *imp_xxh)
+{
+    imp_dbh_t *parent_dbh;
+    int is_multiplex;
+    if (DBIc_ASYNC_WANT_READ(imp_xxh) || DBIc_ASYNC_WANT_WRITE(imp_xxh))
+        return 1;
+    parent_dbh = (DBIc_TYPE(imp_xxh) == DBIt_ST && DBIc_PARENT_COM(imp_xxh))
+        ? (imp_dbh_t*)DBIc_PARENT_COM(imp_xxh)
+        : NULL;
+    is_multiplex = DBIc_ASYNC_MULTIPLEX(imp_xxh)
+        || (parent_dbh && DBIc_ASYNC_MULTIPLEX(parent_dbh));
+    if (!is_multiplex && parent_dbh
+        && (DBIc_ASYNC_WANT_READ(parent_dbh) || DBIc_ASYNC_WANT_WRITE(parent_dbh)))
+        return 1;
+    return 0;
+}
+
+
+static int
+dbih_is_retryable_fetch_method(const char *meth_name)
+{
+    if (!meth_name || meth_name[0] != 'f')
+        return 0;
+    return strEQ(meth_name, "fetch")
+        || strEQ(meth_name, "fetchrow_arrayref")
+        || strEQ(meth_name, "fetchrow_array")
+        || strEQ(meth_name, "fetchrow")
+        || strEQ(meth_name, "fetchrow_hashref")
+        || strEQ(meth_name, "fetch_async_row")
+        || strEQ(meth_name, "fetch_async_hashref");
+}
+
+
+static SV *
+dbih_async_get_watcher_cb(SV *h, imp_xxh_t *imp_xxh, const char *cb_name)
+{
+    dTHX;
+    SV *watcher_sv = NULL;
+    SV **svp = NULL;
+
+    if (!cb_name)
+        return NULL;
+
+    if (h && SvROK(h) && SvTYPE(SvRV(h)) == SVt_PVHV) {
+        HV *hv = (HV*)SvRV(h);
+        MAGIC *mg = mg_find((SV*)hv, PERL_MAGIC_tied);
+        if (mg && mg->mg_obj && SvROK(mg->mg_obj) && SvTYPE(SvRV(mg->mg_obj)) == SVt_PVHV)
+            hv = (HV*)SvRV(mg->mg_obj);
+        svp = hv_fetchs(hv, "AsyncWatcher", 0);
+        if (svp && SvOK(*svp))
+            watcher_sv = *svp;
+    }
+
+    if (!watcher_sv && imp_xxh && DBIc_TYPE(imp_xxh) == DBIt_ST) {
+        SV *parent = DBIc_PARENT_H(imp_xxh);
+        if (parent && SvROK(parent) && SvTYPE(SvRV(parent)) == SVt_PVHV) {
+            HV *phv = (HV*)SvRV(parent);
+            MAGIC *mg = mg_find((SV*)phv, PERL_MAGIC_tied);
+            if (mg && mg->mg_obj && SvROK(mg->mg_obj) && SvTYPE(SvRV(mg->mg_obj)) == SVt_PVHV)
+                phv = (HV*)SvRV(mg->mg_obj);
+            svp = hv_fetchs(phv, "AsyncWatcher", 0);
+            if (svp && SvOK(*svp))
+                watcher_sv = *svp;
+        }
+    }
+
+    if (!watcher_sv || !SvROK(watcher_sv) || SvTYPE(SvRV(watcher_sv)) != SVt_PVHV)
+        return NULL;
+
+    svp = hv_fetch((HV*)SvRV(watcher_sv), cb_name, (I32)strlen(cb_name), 0);
+    if (!svp || !SvROK(*svp) || SvTYPE(SvRV(*svp)) != SVt_PVCV)
+        return NULL;
+
+    return *svp;
+}
+
+
+static SV *
+dbih_async_get_ready_cb(SV *h, imp_xxh_t *imp_xxh)
+{
+    dTHX;
+    HV *hv = NULL;
+    SV **svp = NULL;
+    SV *outer_h = NULL;
+    SV *cb = NULL;
+
+    if (h && SvROK(h) && SvTYPE(SvRV(h)) == SVt_PVHV) {
+        MAGIC *mg;
+        hv = (HV*)SvRV(h);
+        mg = mg_find((SV*)hv, PERL_MAGIC_tied);
+        if (mg && mg->mg_obj && SvROK(mg->mg_obj) && SvTYPE(SvRV(mg->mg_obj)) == SVt_PVHV)
+            hv = (HV*)SvRV(mg->mg_obj);
+    }
+    if (!hv)
+        return NULL;
+
+    svp = hv_fetchs(hv, "_dbi_async_ready_cb", 0);
+    if (svp && SvROK(*svp) && SvTYPE(SvRV(*svp)) == SVt_PVCV)
+        return *svp;
+
+    if (imp_xxh && DBIc_MY_H(imp_xxh)) {
+        outer_h = sv_2mortal(newRV_inc((SV*)DBIc_MY_H(imp_xxh)));
+    }
+    else {
+        outer_h = h;
+    }
+
+    {
+        dSP;
+        I32 count;
+        ENTER;
+        SAVETMPS;
+        PUSHMARK(SP);
+        XPUSHs(outer_h);
+        PUTBACK;
+        count = call_pv("DBI::_make_async_ready_cb", G_SCALAR);
+        SPAGAIN;
+        if (count > 0) {
+            SV *res = POPs;
+            if (SvROK(res) && SvTYPE(SvRV(res)) == SVt_PVCV) {
+                cb = newSVsv(res);
+                if (!hv_stores(hv, "_dbi_async_ready_cb", cb)) {
+                    SvREFCNT_dec(cb);
+                    cb = NULL;
+                }
+            }
+        }
+        PUTBACK;
+        FREETMPS;
+        LEAVE;
+    }
+
+    return cb;
+}
+
+
+static void
+dbih_async_notify_watcher(SV *h, imp_xxh_t *imp_xxh, int fd, const char *event, const char *mode)
+{
+    dTHX;
+    SV *cb_sv;
+    int is_poll;
+    int is_unpoll;
+    int needs_ready_cb;
+
+    if (!event)
+        return;
+
+    is_poll   = strEQ(event, "on_poll");
+    is_unpoll = strEQ(event, "on_unpoll");
+    if (!is_poll && !is_unpoll && fd < 0)
+        return;
+
+    cb_sv = dbih_async_get_watcher_cb(h, imp_xxh, event);
+    if (!cb_sv)
+        return;
+
+    needs_ready_cb = is_poll || strEQ(event, "on_add") || strEQ(event, "on_modify");
+
+    {
+        SV *ready_cb = needs_ready_cb ? dbih_async_get_ready_cb(h, imp_xxh) : NULL;
+        dSP;
+        ENTER;
+        SAVETMPS;
+        PUSHMARK(SP);
+        if (is_unpoll) {
+            /* no arguments */
+        }
+        else if (is_poll) {
+            XPUSHs(sv_2mortal(newSViv(fd >= 0 ? fd : 10)));
+            if (ready_cb)
+                XPUSHs(ready_cb);
+        }
+        else {
+            XPUSHs(sv_2mortal(newSViv(fd)));
+            if (mode || needs_ready_cb)
+                XPUSHs(sv_2mortal(newSVpv(mode ? mode : "r", 0)));
+            if (ready_cb)
+                XPUSHs(ready_cb);
+        }
+        PUTBACK;
+        call_sv(cb_sv, G_DISCARD);
+        FREETMPS;
+        LEAVE;
+    }
+}
+
+
+static int
 set_err_sv(SV *h, imp_xxh_t *imp_xxh, SV *err, SV *errstr, SV *state, SV *method)
 {
     dTHX;
@@ -793,7 +991,7 @@ set_err_sv(SV *h, imp_xxh_t *imp_xxh, SV *err, SV *errstr, SV *state, SV *method
         sv_setsv(h_errstr, errstr);
 
     /* SvTRUE(err) > "0" > "" > undef */
-    if (SvTRUE(err)             /* new error: so assign                 */
+    if (   SvTRUE(err)             /* new error: so assign                 */
         || !SvOK(h_err) /* no existing warn/info: so assign     */
            /* new warn ("0" len 1) > info ("" len 0): so assign         */
         || (SvOK(err) && strlen(SvPV_nolen(err)) > strlen(SvPV_nolen(h_err)))
@@ -1349,6 +1547,7 @@ dbih_make_com(SV *p_h, imp_xxh_t *p_imp_xxh, const char *imp_class, STRLEN imp_s
         /* inherit some flags from parent and carry forward some from template  */
         DBIc_FLAGS(imp)       = (DBIc_FLAGS(p_imp_xxh) & ~DBIcf_INHERITMASK)
                               | (DBIc_FLAGS(imp) & (DBIcf_IMPSET|DBIcf_ACTIVE));
+        DBIc_ASYNC_FLAGS(imp) = (U16)(DBIc_ASYNC_FLAGS(p_imp_xxh) & DBIaf_INHERITMASK);
         ++DBIc_KIDS(p_imp_xxh);
     }
 #ifdef DBI_USE_THREADS
@@ -2086,6 +2285,69 @@ dbih_set_attr_k(SV *h, SV *keysv, int dbikey, SV *valuesv)
     else if (strEQ(key, "LongTruncOk")) {
         DBIc_set(imp_xxh,DBIcf_LongTruncOk, on);
     }
+    else if (strEQ(key, "Async")) {
+        if (on) {
+            GV *gv = gv_fetchmethod_autoload(DBIc_IMP_STASH(imp_xxh), "_async_read_ready", 0);
+            const char *stash_name = (gv && GvSTASH(gv)) ? HvNAME(GvSTASH(gv)) : NULL;
+            if (!gv || !GvCV(gv) || (stash_name && (
+                strEQ(stash_name, "DBD::_::db") ||
+                strEQ(stash_name, "DBD::_::st") ||
+                strEQ(stash_name, "DBD::_::common")))) {
+                croak("Driver does not support non-blocking asynchronous execution (Async => 1)");
+            }
+            DBIc_ASYNC_on(imp_xxh);
+            if (DBIc_TYPE(imp_xxh) == DBIt_DB) {
+                if (sv_isobject(valuesv) && sv_derived_from(valuesv, "DBI::EventLoop")) {
+                    dSP;
+                    ENTER;
+                    SAVETMPS;
+                    PUSHMARK(SP);
+                    XPUSHs(valuesv);
+                    XPUSHs(sv_2mortal(newRV_inc((SV*)DBIc_MY_H(imp_xxh))));
+                    PUTBACK;
+                    call_method("attach", G_DISCARD);
+                    FREETMPS;
+                    LEAVE;
+                    valuesv = &PL_sv_yes;
+                }
+                else if (gv_stashpvs("DBI::EventLoop", 0)) {
+                    SV **wsvp = hv_fetchs((HV*)SvRV(h), "AsyncWatcher", 0);
+                    if (!wsvp || !SvOK(*wsvp)) {
+                        dSP;
+                        ENTER;
+                        SAVETMPS;
+                        PUSHMARK(SP);
+                        XPUSHs(sv_2mortal(newSVpvs("DBI::EventLoop")));
+                        XPUSHs(sv_2mortal(newRV_inc((SV*)DBIc_MY_H(imp_xxh))));
+                        PUTBACK;
+                        call_method("_auto_attach", G_DISCARD);
+                        FREETMPS;
+                        LEAVE;
+                    }
+                }
+            }
+        } else {
+            DBIc_ASYNC_off(imp_xxh);
+            DBIc_ASYNC_WANT_READ_off(imp_xxh);
+            DBIc_ASYNC_WANT_WRITE_off(imp_xxh);
+        }
+        cacheit = 1;
+    }
+    else if (strEQ(key, "AsyncWantRead")) {
+        DBIbf_set(DBIc_ASYNC_FLAGS(imp_xxh), DBIaf_WantRead, on);
+        cacheit = 1;
+    }
+    else if (strEQ(key, "AsyncWantWrite")) {
+        DBIbf_set(DBIc_ASYNC_FLAGS(imp_xxh), DBIaf_WantWrite, on);
+        cacheit = 1;
+    }
+    else if (strEQ(key, "AsyncMultiplex")) {
+        DBIbf_set(DBIc_ASYNC_FLAGS(imp_xxh), DBIaf_Multiplex, on);
+        cacheit = 1;
+    }
+    else if (strEQ(key, "AsyncWatcher") || strEQ(key, "AsyncErrorDetails")) {
+        cacheit = 1;
+    }
     else if (strEQ(key, "RaiseError")) {
         DBIc_set(imp_xxh,DBIcf_RaiseError, on);
     }
@@ -2445,7 +2707,25 @@ dbih_get_attr_k(SV *h, SV *keysv, int dbikey)
     if (valuesv == Nullsv) {
         switch (*key) {
           case 'A':
-            if (keylen==6 && strEQ(key, "Active")) {
+            if (keylen==5 && strEQ(key, "Async")) {
+                valuesv = boolSV(DBIc_ASYNC(imp_xxh));
+            }
+            else if (keylen==13 && strEQ(key, "AsyncWantRead")) {
+                valuesv = boolSV(DBIc_ASYNC_WANT_READ(imp_xxh));
+            }
+            else if (keylen==14 && strEQ(key, "AsyncWantWrite")) {
+                valuesv = boolSV(DBIc_ASYNC_WANT_WRITE(imp_xxh));
+            }
+            else if (keylen==14 && strEQ(key, "AsyncMultiplex")) {
+                valuesv = boolSV(DBIc_ASYNC_MULTIPLEX(imp_xxh));
+            }
+            else if (keylen==12 && strEQ(key, "AsyncWatcher")) {
+                valuesv = &PL_sv_undef;
+            }
+            else if (keylen==17 && strEQ(key, "AsyncErrorDetails")) {
+                valuesv = &PL_sv_undef;
+            }
+            else if (keylen==6 && strEQ(key, "Active")) {
                 valuesv = boolSV(DBIc_ACTIVE(imp_xxh));
             }
             else if (keylen==10 && strEQ(key, "ActiveKids")) {
@@ -3327,6 +3607,80 @@ XS(XS_DBI_dispatch)
 }
 #endif
 
+    if (DBIc_ASYNC(imp_xxh)) {
+        if (!is_DESTROY && (U32)PerlProc_getpid() != imp_xxh->com.std.pid) {
+            croak("PID mismatch on async handle %s (%ld vs %ld): handle created in parent process cannot be used in child fork",
+                neatsvpv(h,0), (long)imp_xxh->com.std.pid, (long)PerlProc_getpid());
+        }
+        {
+            imp_dbh_t *parent_dbh = (DBIc_TYPE(imp_xxh) == DBIt_ST && DBIc_PARENT_COM(imp_xxh))
+                ? (imp_dbh_t*)DBIc_PARENT_COM(imp_xxh)
+                : NULL;
+            int is_multiplex = DBIc_ASYNC_MULTIPLEX(imp_xxh)
+                || (parent_dbh && DBIc_ASYNC_MULTIPLEX(parent_dbh));
+            int want_read = DBIc_ASYNC_WANT_READ(imp_xxh)
+                || (parent_dbh && DBIc_ASYNC_WANT_READ(parent_dbh));
+            int want_write = DBIc_ASYNC_WANT_WRITE(imp_xxh)
+                || (parent_dbh && DBIc_ASYNC_WANT_WRITE(parent_dbh));
+
+            if (!is_multiplex && (want_read || want_write)) {
+                if (!(ima_flags & IMA_ASYNC_METHOD)
+                    && !strEQ(meth_name, "FETCH")
+                    && !strEQ(meth_name, "STORE")
+                    && !strEQ(meth_name, "EXISTS")
+                    && !strEQ(meth_name, "err")
+                    && !strEQ(meth_name, "errstr")
+                    && !strEQ(meth_name, "state")
+                    && !strEQ(meth_name, "set_err")
+                    && !strEQ(meth_name, "finish")
+                    && !strEQ(meth_name, "disconnect")
+                    && !strEQ(meth_name, "fetch_async_row")
+                    && !strEQ(meth_name, "fetch_async_hashref")
+                    && !is_DESTROY) {
+                    SV *on_busy_cb = dbih_async_get_watcher_cb(orig_h, imp_xxh, "on_busy");
+                    while (!is_multiplex && (want_read || want_write) && on_busy_cb) {
+                        const char *mode_str = (want_read && want_write) ? "rw"
+                                             : (want_read ? "r" : "w");
+                        I32 cb_count;
+                        int keep_waiting = 0;
+
+                        ENTER;
+                        SAVETMPS;
+                        PUSHMARK(SP);
+                        XPUSHs(orig_h);
+                        XPUSHs(sv_2mortal(newSVpv(mode_str, 0)));
+                        PUTBACK;
+                        cb_count = call_sv(on_busy_cb, G_SCALAR);
+                        MSPAGAIN;
+                        if (cb_count > 0) {
+                            SV *cb_res = POPs;
+                            keep_waiting = SvTRUE(cb_res) ? 1 : 0;
+                        }
+                        PUTBACK;
+                        FREETMPS;
+                        LEAVE;
+
+                        if (!keep_waiting)
+                            break;
+
+                        is_multiplex = DBIc_ASYNC_MULTIPLEX(imp_xxh)
+                            || (parent_dbh && DBIc_ASYNC_MULTIPLEX(parent_dbh));
+                        want_read = DBIc_ASYNC_WANT_READ(imp_xxh)
+                            || (parent_dbh && DBIc_ASYNC_WANT_READ(parent_dbh));
+                        want_write = DBIc_ASYNC_WANT_WRITE(imp_xxh)
+                            || (parent_dbh && DBIc_ASYNC_WANT_WRITE(parent_dbh));
+                        on_busy_cb = dbih_async_get_watcher_cb(orig_h, imp_xxh, "on_busy");
+                    }
+                    if (!is_multiplex && (want_read || want_write)) {
+                        croak("Synchronous concurrency violation on busy handle %s: cannot invoke %s while %s is active",
+                            neatsvpv(h,0), meth_name,
+                            want_read ? "AsyncWantRead" : "AsyncWantWrite");
+                    }
+                }
+            }
+        }
+    }
+
     if ((i = DBIc_DEBUGIV(imp_xxh))) { /* merge handle into global */
         I32 h_trace_level = (i & DBIc_TRACE_LEVEL_MASK);
         if ( h_trace_level > trace_level )
@@ -3635,6 +3989,7 @@ XS(XS_DBI_dispatch)
 
     {
         CV *meth_cv;
+        SV *async_fetch_arg1 = NULL;
 #ifdef DBI_save_hv_fetch_ent
         HE save_mh;
         if (meth_type == methtype_FETCH)
@@ -3734,6 +4089,14 @@ XS(XS_DBI_dispatch)
                 meth_name, HvNAME(DBIc_IMP_STASH(imp_xxh)));
         }
 
+        if (DBIc_ASYNC(imp_xxh) && items >= 2 && dbih_is_retryable_fetch_method(meth_name)) {
+            async_fetch_arg1 = ST(1);
+            if (async_fetch_arg1) {
+                SvREFCNT_inc(async_fetch_arg1);
+                SAVEFREESV(async_fetch_arg1);
+            }
+        }
+
         PUSHMARK(mark);  /* mark arguments again so we can pass them on */
 
         /* Note: the handle on the stack is still an object blessed into a
@@ -3772,6 +4135,186 @@ XS(XS_DBI_dispatch)
         }
 
         XSprePUSH; /* reset SP to base of stack frame */
+
+        if (DBIc_ASYNC(imp_xxh)
+            && !keep_error
+            && !(ima_flags & IMA_ASYNC_METHOD)
+            && !is_DESTROY
+            && meth_type != methtype_FETCH
+            && meth_type != methtype_set_err
+            && !strEQ(meth_name, "STORE")
+            && !strEQ(meth_name, "EXISTS")
+            && !strEQ(meth_name, "err")
+            && !strEQ(meth_name, "errstr")
+            && !strEQ(meth_name, "state")
+            && !SvTRUE(DBIc_ERR(imp_xxh))
+            && dbih_is_async_pending(imp_xxh))
+        {
+            SV *on_wait_cb = dbih_async_get_watcher_cb(orig_h, imp_xxh, "on_wait");
+            if (on_wait_cb) {
+                imp_dbh_t *parent_dbh = (DBIc_TYPE(imp_xxh) == DBIt_ST && DBIc_PARENT_COM(imp_xxh))
+                    ? (imp_dbh_t*)DBIc_PARENT_COM(imp_xxh)
+                    : NULL;
+                int is_multiplex = DBIc_ASYNC_MULTIPLEX(imp_xxh)
+                    || (parent_dbh && DBIc_ASYNC_MULTIPLEX(parent_dbh));
+                int is_retry_fetch = dbih_is_retryable_fetch_method(meth_name);
+
+                while (!SvTRUE(DBIc_ERR(imp_xxh)) && dbih_is_async_pending(imp_xxh)) {
+                    int self_tracks = DBIc_ASYNC_WANT_READ(imp_xxh)
+                        || DBIc_ASYNC_WANT_WRITE(imp_xxh)
+                        || is_multiplex;
+                    int want_read = DBIc_ASYNC_WANT_READ(imp_xxh)
+                        || (!self_tracks && parent_dbh && DBIc_ASYNC_WANT_READ(parent_dbh));
+                    int want_write = DBIc_ASYNC_WANT_WRITE(imp_xxh)
+                        || (!self_tracks && parent_dbh && DBIc_ASYNC_WANT_WRITE(parent_dbh));
+                    SV *wait_rv;
+                    int has_real_err = 0;
+
+                    if (!(want_read || want_write))
+                        break;
+
+                    wait_rv = sv_newmortal();
+
+                    while (want_read || want_write) {
+                        const char *mode_str = (want_read && want_write) ? "rw"
+                                             : (want_read ? "r" : "w");
+                        I32 cb_count;
+                        SV *cur_err = DBIc_ERR(imp_xxh);
+
+                        if (SvTRUE(cur_err))
+                            break;
+                        if (!is_multiplex && parent_dbh && SvTRUE(DBIc_ERR(parent_dbh)))
+                            break;
+
+                        on_wait_cb = dbih_async_get_watcher_cb(orig_h, imp_xxh, "on_wait");
+                        if (!on_wait_cb)
+                            break;
+
+                        ENTER;
+                        SAVETMPS;
+                        XSprePUSH;
+                        PUSHMARK(SP);
+                        XPUSHs(orig_h);
+                        XPUSHs(sv_2mortal(newSVpv(mode_str, 0)));
+                        PUTBACK;
+                        cb_count = call_sv(on_wait_cb, G_SCALAR);
+                        SPAGAIN;
+                        if (cb_count > 0) {
+                            SV *res = POPs;
+                            sv_setsv(wait_rv, res);
+                        }
+                        else {
+                            sv_setsv(wait_rv, &PL_sv_undef);
+                        }
+                        PUTBACK;
+                        FREETMPS;
+                        LEAVE;
+
+                        want_read = DBIc_ASYNC_WANT_READ(imp_xxh)
+                            || (!self_tracks && parent_dbh && DBIc_ASYNC_WANT_READ(parent_dbh));
+                        want_write = DBIc_ASYNC_WANT_WRITE(imp_xxh)
+                            || (!self_tracks && parent_dbh && DBIc_ASYNC_WANT_WRITE(parent_dbh));
+                    }
+
+                    {
+                        SV *cur_err = DBIc_ERR(imp_xxh);
+                        if (SvTRUE(cur_err)) {
+                            has_real_err = 1;
+                        }
+                        else if ((!is_multiplex || (parent_dbh && !DBIc_ACTIVE(parent_dbh))) && parent_dbh) {
+                            SV *perr = DBIc_ERR(parent_dbh);
+                            if (SvTRUE(perr)) {
+                                set_err_sv(h, imp_xxh, perr, DBIc_ERRSTR(parent_dbh), DBIc_STATE(parent_dbh), &PL_sv_no);
+                                has_real_err = 1;
+                            }
+                        }
+                    }
+
+                    if (has_real_err) {
+                        if (DBIc_TYPE(imp_xxh) == DBIt_ST && strEQ(meth_name, "execute")) {
+                            DBIc_ACTIVE_off(imp_xxh);
+                        }
+                        XSprePUSH;
+                        if (gimme == G_SCALAR) {
+                            EXTEND(SP, 1);
+                            ST(0) = &PL_sv_undef;
+                            outitems = 1;
+                        }
+                        else {
+                            outitems = 0;
+                        }
+                        break;
+                    }
+
+                    if (want_read || want_write) {
+                        XSprePUSH;
+                        if (gimme == G_SCALAR) {
+                            EXTEND(SP, 1);
+                            ST(0) = &PL_sv_undef;
+                            outitems = 1;
+                        }
+                        else {
+                            outitems = 0;
+                        }
+                        break;
+                    }
+
+                    if (is_retry_fetch) {
+                        XSprePUSH;
+                        EXTEND(SP, async_fetch_arg1 ? 2 : 1);
+                        PUSHMARK(SP);
+                        PUSHs(h);
+                        if (async_fetch_arg1)
+                            PUSHs(async_fetch_arg1);
+                        PUTBACK;
+                        outitems = call_sv((SV*)meth_cv, gimme);
+                        SPAGAIN;
+                        XSprePUSH;
+                    }
+                    else {
+                        XSprePUSH;
+                        if (gimme != G_VOID) {
+                            EXTEND(SP, 1);
+                            if (SvTRUE(wait_rv)) {
+                                ST(0) = wait_rv;
+                            }
+                            else if (DBIc_TYPE(imp_xxh) == DBIt_ST && DBIc_ROW_COUNT((imp_sth_t*)imp_xxh) > 0) {
+                                ST(0) = sv_2mortal(newSViv(DBIc_ROW_COUNT((imp_sth_t*)imp_xxh)));
+                            }
+                            else {
+                                ST(0) = sv_2mortal(newSVpvs("0E0"));
+                            }
+                            outitems = 1;
+                        }
+                        else {
+                            outitems = 0;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (DBIc_ASYNC(imp_xxh) && DBIc_TYPE(imp_xxh) == DBIt_DB && strEQ(meth_name, "disconnect")) {
+            HV *dbh_hv = (HV*)SvRV(h);
+            if (dbh_hv && SvTYPE(dbh_hv) == SVt_PVHV) {
+                SV **w_svp = hv_fetchs(dbh_hv, "AsyncWatcher", 0);
+                if (w_svp && SvROK(*w_svp) && SvTYPE(SvRV(*w_svp)) == SVt_PVHV) {
+                    SV **cb_svp = hv_fetchs((HV*)SvRV(*w_svp), "on_disconnect", 0);
+                    if (cb_svp && SvROK(*cb_svp) && SvTYPE(SvRV(*cb_svp)) == SVt_PVCV) {
+                        dSP;
+                        ENTER;
+                        SAVETMPS;
+                        PUSHMARK(SP);
+                        XPUSHs(sv_2mortal(newSVpvs("Database handle disconnected")));
+                        PUTBACK;
+                        call_sv(*cb_svp, G_VOID | G_DISCARD);
+                        FREETMPS;
+                        LEAVE;
+                    }
+                }
+            }
+        }
 
 #ifdef DBI_save_hv_fetch_ent
         if (meth_type == methtype_FETCH)
@@ -4476,7 +5019,6 @@ BOOT:
      * never actually call it as an XS sub, or it will crash and burn! */
     (void) newXS("DBI::_dbi_state_lval", (XSUBADDR_t)(void (*) (void))_dbi_state_lval, __FILE__);
 
-
 I32
 constant()
         PROTOTYPE:
@@ -4753,6 +5295,13 @@ _install_method(dbi_class, meth_name, file, attribs=Nullsv)
     if (trace_msg)
         PerlIO_printf(DBILOGFP,"%s\n", SvPV_nolen(trace_msg));
     file = savepv(file);
+    {
+        const char *leaf = strrchr(meth_name, ':');
+        leaf = leaf ? leaf + 1 : meth_name;
+        if (strEQ(leaf, "_async_read_ready") || strEQ(leaf, "_async_write_ready")) {
+            ima->flags |= IMA_ASYNC_METHOD;
+        }
+    }
     cv = newXS(meth_name, XS_DBI_dispatch, file);
     SvPVX((SV *)cv) = file;
     SvLEN((SV *)cv) = 1;
@@ -5386,6 +5935,94 @@ fetch(sth)
             sv_setsv(AvARRAY(av)[num_fields], POPs);
         PUTBACK;
         ST(0) = sv_2mortal(newRV_inc((SV*)av));
+    }
+
+
+void
+fetch_async_row(sth)
+    SV *        sth
+    CODE:
+    {
+        D_imp_sth(sth);
+        if (DBIc_CALL_DEPTH(imp_sth) >= 99) {
+            croak("Deep recursion in fetch_async_row");
+        }
+        SAVEINT(DBIc_CALL_DEPTH(imp_sth));
+        DBIc_CALL_DEPTH(imp_sth)++;
+
+        if (GIMME_V == G_ARRAY) {
+            croak("fetch_async_row evaluated in list context; forbidden to avoid dualvar array emptiness logic traps");
+        }
+        
+        dSP;
+        ENTER;
+        SAVETMPS;
+        PUSHMARK(SP);
+        XPUSHs(sth);
+        PUTBACK;
+        int count = call_method("fetchrow_arrayref", G_SCALAR);
+        SPAGAIN;
+        SV *res = (count > 0) ? POPs : &PL_sv_undef;
+        SV *ret = &PL_sv_undef;
+
+        if (SvOK(res)) {
+            ret = SvREFCNT_inc(res);
+        } else if (!DBIc_ACTIVE(imp_sth)
+            && (DBIc_ASYNC_WANT_READ(imp_sth) || DBIc_ASYNC_WANT_WRITE(imp_sth))) {
+            DBIc_ASYNC_WANT_READ_off(imp_sth);
+            DBIc_ASYNC_WANT_WRITE_off(imp_sth);
+        }
+        PUTBACK;
+        FREETMPS;
+        LEAVE;
+
+        ST(0) = (ret == &PL_sv_undef) ? &PL_sv_undef : sv_2mortal(ret);
+        XSRETURN(1);
+    }
+
+
+void
+fetch_async_hashref(sth, name_sv=NULL)
+    SV *        sth
+    SV *        name_sv
+    CODE:
+    {
+        D_imp_sth(sth);
+        if (DBIc_CALL_DEPTH(imp_sth) >= 99) {
+            croak("Deep recursion in fetch_async_hashref");
+        }
+        SAVEINT(DBIc_CALL_DEPTH(imp_sth));
+        DBIc_CALL_DEPTH(imp_sth)++;
+
+        if (GIMME_V == G_ARRAY) {
+            croak("fetch_async_hashref MUST be evaluated in scalar context. Evaluating in list-context intercepts unrecoverable truthiness traps.");
+        }
+
+        dSP;
+        ENTER;
+        SAVETMPS;
+        PUSHMARK(SP);
+        XPUSHs(sth);
+        if (name_sv) XPUSHs(name_sv);
+        PUTBACK;
+        int count = call_method("fetchrow_hashref", G_SCALAR);
+        SPAGAIN;
+        SV *res = (count > 0) ? POPs : &PL_sv_undef;
+        SV *ret = &PL_sv_undef;
+
+        if (SvOK(res)) {
+            ret = SvREFCNT_inc(res);
+        } else if (!DBIc_ACTIVE(imp_sth)
+            && (DBIc_ASYNC_WANT_READ(imp_sth) || DBIc_ASYNC_WANT_WRITE(imp_sth))) {
+            DBIc_ASYNC_WANT_READ_off(imp_sth);
+            DBIc_ASYNC_WANT_WRITE_off(imp_sth);
+        }
+        PUTBACK;
+        FREETMPS;
+        LEAVE;
+
+        ST(0) = (ret == &PL_sv_undef) ? &PL_sv_undef : sv_2mortal(ret);
+        XSRETURN(1);
     }
 
 
